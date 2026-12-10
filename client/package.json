@@ -1,5 +1,5 @@
 {
-  "name": "agy-mirror-client-security",
+  "name": "agy-mirror-client",
   "private": true,
   "license": "MIT",
   "scripts": {

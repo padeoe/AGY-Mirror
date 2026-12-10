@@ -25,11 +25,13 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - name: Reproduce the browser bundle from the tagged sources
+        working-directory: client
         run: |
           npm ci --ignore-scripts
           rm workspace-e2ee.js
           npm run build
-          sha256sum --strict --check SHA256SUMS
+      - name: Verify the rebuilt snapshot
+        run: sha256sum --strict --check SHA256SUMS
 
   release:
     needs: rebuild
@@ -57,9 +59,9 @@ jobs:
               --notes "从本标签获取传输源码、构建依赖锁和复现步骤。SHA256SUMS 记录了本版本浏览器脚本和公开文件的 SHA-256。"
           fi
           if [[ $(gh release view "$tag" --json isDraft --jq .isDraft) == true ]]; then
-            gh release upload "$tag" SHA256SUMS workspace-e2ee.js --clobber
+            gh release upload "$tag" SHA256SUMS client/workspace-e2ee.js --clobber
             gh release edit "$tag" --draft=false
           fi
           gh release download "$tag" -D "$RUNNER_TEMP/audit-assets" -p SHA256SUMS -p workspace-e2ee.js
           cmp SHA256SUMS "$RUNNER_TEMP/audit-assets/SHA256SUMS"
-          cmp workspace-e2ee.js "$RUNNER_TEMP/audit-assets/workspace-e2ee.js"
+          cmp client/workspace-e2ee.js "$RUNNER_TEMP/audit-assets/workspace-e2ee.js"
