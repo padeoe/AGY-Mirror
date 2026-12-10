@@ -1,0 +1,14 @@
+{
+  "name": "agy-mirror-client-security",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "build": "esbuild renderer/workspace-e2ee.mjs --bundle --format=iife --platform=browser --target=chrome109,safari17,firefox115 --minify --outfile=workspace-e2ee.js"
+  },
+  "dependencies": {
+    "@noble/post-quantum": "0.8.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}
