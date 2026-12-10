@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="864" height="344" viewBox="0 0 864 344" role="img" aria-labelledby="title desc">
   <title id="title">LS Link 远程会话传输路径</title>
-  <desc id="desc">浏览器和远程设备通过 WebRTC 直接传送密文，也可以经 AGY-Mirror 的 WSS 中继双向转发密文。远程设备解密后，向配置的模型服务发送推理请求并接收回复。</desc>
+  <desc id="desc">笔记本或手机上的浏览器与远程电脑或服务器通过 WebRTC 直接传送密文，也可以经 AGY-Mirror 的 WSS 中继双向转发密文。远程设备解密后，向配置的模型服务发送推理请求并接收回复。</desc>
   <defs>
     <marker id="blue" viewBox="0 0 8 8" markerWidth="6" markerHeight="6" refX="6" refY="4" orient="auto-start-reverse">
       <path d="m1 1 5 3-5 3" fill="none" stroke="#3862a1" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
@@ -24,7 +24,7 @@
         .detail { fill: #bcc8d5; }
         .route { fill: #b4d0f7; }
         .secure, #blue path { stroke: #93b9ec; }
-        .api, #gray path, .icon { stroke: #b5c3d4; }
+        .api, #gray path { stroke: #b5c3d4; }
       }
     </style>
   </defs>
@@ -40,8 +40,8 @@
 
   <!-- The relay and direct channel both connect the same two endpoints. -->
   <g class="secure" stroke-dasharray="5 5" stroke-linecap="round">
-    <path d="M103 211v-89q0-12 12-12h66"/>
-    <path d="M391 110h86q12 0 12 12v89"/>
+    <path d="M103 194v-72q0-12 12-12h66"/>
+    <path d="M391 110h86q12 0 12 12v72"/>
   </g>
   <g>
     <rect class="panel" x="185" y="74" width="203" height="73" rx="8" fill="white" stroke="#a8b8cc"/>
@@ -55,20 +55,44 @@
   <text x="292" y="276" text-anchor="middle" class="detail">双向传输密文</text>
 
   <g class="panel" fill="white" stroke="#9cacc0">
-    <rect x="25" y="214" width="156" height="77" rx="7"/>
-    <rect x="404" y="214" width="170" height="77" rx="7"/>
+    <rect x="25" y="197" width="156" height="127" rx="7"/>
+    <rect x="404" y="197" width="170" height="127" rx="7"/>
     <rect x="709" y="214" width="133" height="77" rx="7"/>
   </g>
-  <g class="icon" fill="none" stroke="#344c68" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-    <rect x="40" y="239" width="25" height="20" rx="2"/>
-    <path d="M40 245h25m-20-3h1m3 0h1"/>
-    <rect x="420" y="238" width="27" height="20" rx="2"/>
-    <path d="M433.5 258v5m-7 0h14m-16-17 3 3-3 3m6 0h5"/>
+  <!-- Overlapping devices echo the paired-device guide. -->
+  <g aria-label="笔记本电脑和手机上的浏览器" stroke-linejoin="round">
+    <rect x="52" y="209" width="77" height="48" rx="3.5" fill="#344155" stroke="#66768a"/>
+    <rect x="56" y="213" width="69" height="40" rx="1.5" fill="#e5ecf1"/>
+    <image x="77" y="219" width="28" height="28" xlink:href="data:image/png;base64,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8oKUF0m0OBj3F4Sigo10zd468MrxeX/llL9XSguOUOxjtxqw2/xaek/8ffCvIO3O+UTd79Wqzv3ZInzPYqQeuOLmzNjldvakKoZEnLTCr2C+ZbsCeo0E++rZ9GD0CUCKN12ghdz3ro1mLNTc//ple4kqLqrf8LKPGg9uoqkv2duASyHszhmVU0lenwV2v4ABHnzvzQVHEjiJOhwz1ZpKgUuN/oftCjvZTi6TyB10A+GpvxB9KmGx7VpUwO6uuPzoWZ9zREfzdSA2AJ9V4PeBJ6yEqZA+i/RLrF77DCLkCikI5Orcn+4P2sFZ1bWfvKgsJzYONkqkOsAVNh/FWiK5dtbt3OfsBV+dtXCB+WzMoFHZZGjJfOv03T5uqFY3ZTVutGBRLwdORVUiMIv9QcQncytzykxyWdXqnEcPiOng3bTvuyX/kpOKuFNAFdanZG0Ab7YdbeVuVzv1XZcXbNcsdlI2RMyenrjipbM+brTWfK1cHDybq0q4FANSBP1v0AakTxb7TSgsSPYgYA8JOIPenC3PqDUbLatGjgQ/FFvxYltvF74vO1sH56yvBqd+4d9IuR+5zUwtTh7t+b2r51T3QrZfq3Q+KyHVpR7MLUHSTzC/CvFCCA9kSbsuRJ0wrs7Zeig4z73tV9hPq5ennVQ7SXW3jri+waneaPtXQbeBe1nqTSs/ybjGrm2SrRQgTdekf3nsXD3eItVWLalW4VKBgBWRatDtSL+GdSboeuhFqAWhztNvZf1/jntZh8UvnnD1hYBJCVUx0EuJ4hld9VKyHXpRp1q8RdYbbK8DJpqG4IZ+nerBRUf2uHbdNN26sKk02RlT2PchNmN/BcIWSAnqvOXgXiKNQOiAZ42GqV770HPG8LwI1TWfuACAwmk3/7kRwKiKdZzu0guKdfRqzCmy1lteg32MYHyuVvv69TPedES32+lpKuLt4K2ILdj3kdhO7ZowDWE4lnhW9xmIvD9JdfYDhz33F8Qgv/yq8ynItfXKW33Cx16vJGQrSCRS8ZwT+NG/T/h37xHs8b/bfFo4oTXDr5/3cP5HrXe9y73fvg44taRsLm3/TiATWqaeV1MhVGff/7zn/CJQ5vDyj59XgOeIMtM2o/M5obItlVZ2g2Nw2vnYiP9xHfjEP9yuXicEyn/yLOSrNqOjMDvNQmkkqtfc94Ln+v8AYEZUtE9oQPgAAAAndEVYdHNvZnR3YXJlAGh0dHBzOi8vbGVnYWN5LmltYWdlbWFnaWNrLm9yZ2uieu8AAAAYdEVYdFRodW1iOjpEb2N1bWVudDo6UGFnZXMAMaf/uy8AAAAYdEVYdFRodW1iOjpJbWFnZTo6SGVpZ2h0ADEyOEN8QYAAAAAXdEVYdFRodW1iOjpJbWFnZTo6V2lkdGgAMTI40I0R3QAAABl0RVh0VGh1bWI6Ok1pbWV0eXBlAGltYWdlL3BuZz+yVk4AAAAXdEVYdFRodW1iOjpNVGltZQAxNzk2NTM0OTQwmlnHjgAAABJ0RVh0VGh1bWI6OlNpemUAODg4M0JCAadF8gAAAGF0RVh0VGh1bWI6OlVSSQBmaWxlOi8vL2hvbWUvcGFkZW9lL2NvZGVzL2Nsb3VkLWNvZGV4LWFneS1zc2gvcHVibGljL2xhbmRpbmctaW1hZ2VzL2Jyb3dzZXItY2hyb21lLnBuZ2lv3dMAAAAASUVORK5CYII="/>
+    <path d="M52 257h77l8 6H44z" fill="#a5afba" stroke="#647387"/>
+    <path d="M44 263h93l-4 2H48z" fill="#6e7d90"/>
+    <path d="M80 258h22l2 2H78z" fill="#768596"/>
+    <rect x="115" y="226" width="24" height="42" rx="4" fill="#2c394b" stroke="#8795a6"/>
+    <rect x="118" y="229" width="18" height="35" rx="2" fill="#d0dfe7"/>
+    <path d="M124 230h6m-6 32h6" fill="none" stroke="#627387" stroke-width="1.4" stroke-linecap="round"/>
+    <path d="M121 237h10m-10 4h7m-7 4h12" fill="none" stroke="#7a95ab" stroke-width="1.4"/>
   </g>
-  <text x="77" y="248" class="node">浏览器</text>
-  <text x="77" y="272" class="detail">网页工作区</text>
-  <text x="457" y="248" class="node">远程设备</text>
-  <text x="457" y="272" class="detail">Antigravity</text>
+  <g aria-label="远程电脑和机架服务器" stroke-linejoin="round">
+    <path d="M468 245h9v6l7 2v2h-23v-2l7-2z" fill="#8896a5" stroke="#5e6e80"/>
+    <rect x="442" y="207" width="63" height="39" rx="2.5" fill="#303b4a" stroke="#748395"/>
+    <rect x="446" y="211" width="55" height="29" rx="1" fill="#162736"/>
+    <path d="m451 216 3 2.5-3 2.5m7 0h9" fill="none" stroke="#a5dfdb" stroke-width="1.5"/>
+    <path d="M451 227h28m-28 4h17" fill="none" stroke="#708998" stroke-width="1.5"/>
+    <rect x="510" y="211" width="20" height="42" rx="2" fill="#3d4b5b" stroke="#798899"/>
+    <path d="M514 218h12m-12 3h12m-12 3h12" stroke="#8999a8"/>
+    <circle cx="520" cy="246" r="1.6" fill="#8cddd1"/>
+    <path d="m453 255 6-4h69l6 4z" fill="#9ca9b7" stroke="#627182"/>
+    <rect x="453" y="255" width="81" height="11" rx="1.8" fill="#405061" stroke="#66788a"/>
+    <path d="M458 257.5v6m4-6v6m4-6v6m4-6v6m4-6v6m4-6v6m4-6v6m4-6v6" stroke="#96a7b7" stroke-width="1.3"/>
+    <path d="M493 259h18m-18 3h18" stroke="#a2b2bf" stroke-width="1.2"/>
+    <circle cx="525" cy="261" r="1.6" fill="#8cddd1"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="103" y="290" class="node">浏览器</text>
+    <text x="103" y="313" class="detail">网页工作区</text>
+    <text x="489" y="290" class="node">远程设备</text>
+    <text x="489" y="313" class="detail">Antigravity</text>
+  </g>
 
   <text x="642" y="216" text-anchor="middle" class="detail">推理请求</text>
   <path class="api" d="M705 260H577"/>
