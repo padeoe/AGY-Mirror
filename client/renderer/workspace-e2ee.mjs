@@ -212,6 +212,13 @@ export function createE2eeClientTransport({
     rtcMaxBackoffMs = 60_000,
     rtcPingIntervalMs = 20_000,
     rtcPingTimeoutMs = 6_000,
+    wssPingIntervalMs = 25_000,
+    wssPingTimeoutMs = 6_000,
+    wsOpenTimeoutMs = 3_500,
+    networkProbeDebounceMs = 400,
+    networkChangeProbeTimeoutMs = 2_500,
+    rtcNetworkReprobeDelayMs = 600,
+    listenNetworkEvents = true,
     connectTimeoutMs = 15_000,
     autoRtcProbe = true,
     autoMeasure = true,
@@ -235,6 +242,7 @@ export function createE2eeClientTransport({
     let flow = null;
     let reassembler = null;
     let pingTimer = null;
+    let wssHealthProbePromise = null;
     let nextStreamId = 1;
     let connectPromise = null;
     let activeMeta = null;
@@ -255,6 +263,21 @@ export function createE2eeClientTransport({
     let flushScheduled = false;
     let initialMeasureDone = false;
     let lifecycleCleanup = null;
+    let networkEventTimer = null;
+    let pendingNetworkSource = null;
+    let recentNetworkChangeAt = 0;
+    const readNetworkSig = () => {
+        try {
+            const conn = typeof navigator !== 'undefined'
+                ? (navigator.connection || navigator.mozConnection || navigator.webkitConnection)
+                : null;
+            if (!conn) return '';
+            return `${conn.type || ''}|${conn.effectiveType || ''}`;
+        } catch {
+            return '';
+        }
+    };
+    let lastNetworkSig = readNetworkSig();
     const rtcWaiters = new Set();
     const pendingPings = new Map(); // base64url(token) -> { resolve, reject, timer, channel }
 
@@ -818,8 +841,16 @@ export function createE2eeClientTransport({
                 void measureLatency({ forceReprobe: false }).catch(() => {});
             }
             if (scheduleRetry && !closedByUser && webrtcEnabled && negotiatedWebrtc && RTCPeerConnectionImpl) {
-                const wait = rtcBackoffMs;
-                rtcBackoffMs = Math.min(rtcMaxBackoffMs, Math.round(rtcBackoffMs * 2));
+                const afterNetChange = recentNetworkChangeAt > 0 && (Date.now() - recentNetworkChangeAt) < 15_000;
+                let wait;
+                if (afterNetChange) {
+                    recentNetworkChangeAt = 0;
+                    rtcBackoffMs = rtcInitialBackoffMs;
+                    wait = rtcNetworkReprobeDelayMs;
+                } else {
+                    wait = rtcBackoffMs;
+                    rtcBackoffMs = Math.min(rtcMaxBackoffMs, Math.round(rtcBackoffMs * 2));
+                }
                 scheduleRtcProbe(wait);
             }
         }
@@ -1307,17 +1338,159 @@ export function createE2eeClientTransport({
         if (didEnqueue) flushFlow();
     }
 
+    function verifyWssLiveness(timeoutMs = wssPingTimeoutMs, reason = 'wss_ping_timeout') {
+        if (closedByUser || state !== 'active' || !ws || ws.readyState !== 1) {
+            return Promise.resolve(false);
+        }
+        if (wssHealthProbePromise) return wssHealthProbePromise;
+        const targetWs = ws;
+        const run = sendCorrelatedPing('wss', Math.max(50, timeoutMs))
+            .then(() => ws === targetWs && state === 'active' && !closedByUser)
+            .catch(() => {
+                if (ws === targetWs && state === 'active' && !closedByUser) {
+                    teardownTransport(reason);
+                }
+                return false;
+            })
+            .finally(() => {
+                if (wssHealthProbePromise === run) wssHealthProbePromise = null;
+            });
+        wssHealthProbePromise = run;
+        return run;
+    }
+
+    function executeNetworkOrVisibilityRecovery(source) {
+        if (closedByUser || state === 'mismatch' || state === 'closed') return;
+        const isNetSwitch = source === 'online' || source === 'connection-change';
+        if (state === 'idle') {
+            void ensureConnected().catch(() => {});
+            return;
+        }
+        if (state === 'connecting') {
+            if (isNetSwitch) {
+                teardownTransport(`network_${source}_redial`);
+                void ensureConnected().catch(() => {});
+            }
+            return;
+        }
+        if (state !== 'active') return;
+
+        if (activeTransport === 'webrtc' && rtc) {
+            sendRtcPing(rtc);
+            if (isNetSwitch) {
+                void verifyWssLiveness(networkChangeProbeTimeoutMs, `network_${source}_wss_dead`).then(alive => {
+                    if (!alive && !closedByUser && state === 'idle') {
+                        void ensureConnected().catch(() => {});
+                    }
+                });
+            }
+            return;
+        }
+
+        void verifyWssLiveness(networkChangeProbeTimeoutMs, `network_${source}_wss_dead`).then(alive => {
+            if (closedByUser) return;
+            if (!alive) {
+                if (state === 'idle') void ensureConnected().catch(() => {});
+                return;
+            }
+            if (
+                state === 'active'
+                && activeTransport === 'wss'
+                && webrtcEnabled
+                && negotiatedWebrtc
+                && RTCPeerConnectionImpl
+                && !rtc
+                && !pendingRtcRecovery
+            ) {
+                rtcBackoffMs = rtcInitialBackoffMs;
+                scheduleRtcProbe(rtcNetworkReprobeDelayMs);
+            }
+        });
+    }
+
+    function notifyNetworkChange(source = 'online') {
+        if (closedByUser || state === 'mismatch' || state === 'closed') return;
+        if (source === 'connection-change') {
+            const nextSig = readNetworkSig();
+            if (nextSig && lastNetworkSig && nextSig === lastNetworkSig && state === 'active') {
+                return;
+            }
+            lastNetworkSig = nextSig;
+        }
+        const isNetSwitch = source === 'online' || source === 'connection-change';
+        if (isNetSwitch) {
+            recentNetworkChangeAt = Date.now();
+        }
+        // Prioritize network switches over simple visibility wake-ups when coalescing bursts.
+        if (!pendingNetworkSource || isNetSwitch) {
+            pendingNetworkSource = source;
+        }
+        if (networkEventTimer) clearTimeout(networkEventTimer);
+        const delay = Math.max(0, networkProbeDebounceMs);
+        if (delay === 0) {
+            const chosen = pendingNetworkSource;
+            pendingNetworkSource = null;
+            executeNetworkOrVisibilityRecovery(chosen);
+            return;
+        }
+        networkEventTimer = setTimeout(() => {
+            networkEventTimer = null;
+            const chosen = pendingNetworkSource || source;
+            pendingNetworkSource = null;
+            executeNetworkOrVisibilityRecovery(chosen);
+        }, delay);
+        if (typeof networkEventTimer.unref === 'function') networkEventTimer.unref();
+    }
+
+    if (listenNetworkEvents && typeof window !== 'undefined') {
+        const onPageHide = evt => {
+            if (!evt?.persisted) {
+                teardownTransport('pagehide');
+            }
+        };
+        const onPageShow = evt => {
+            if (evt?.persisted) notifyNetworkChange('pageshow');
+        };
+        const onOnline = () => notifyNetworkChange('online');
+        const onVis = () => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+                notifyNetworkChange('visibility');
+            }
+        };
+        const onConnChange = () => notifyNetworkChange('connection-change');
+        const netConn = typeof navigator !== 'undefined'
+            ? (navigator.connection || navigator.mozConnection || navigator.webkitConnection)
+            : null;
+        window.addEventListener('pagehide', onPageHide);
+        window.addEventListener('pageshow', onPageShow);
+        window.addEventListener('online', onOnline);
+        if (typeof document !== 'undefined') {
+            document.addEventListener('visibilitychange', onVis);
+        }
+        if (netConn && typeof netConn.addEventListener === 'function') {
+            netConn.addEventListener('change', onConnChange);
+        }
+        lifecycleCleanup = () => {
+            window.removeEventListener('pagehide', onPageHide);
+            window.removeEventListener('pageshow', onPageShow);
+            window.removeEventListener('online', onOnline);
+            if (typeof document !== 'undefined') {
+                document.removeEventListener('visibilitychange', onVis);
+            }
+            if (netConn && typeof netConn.removeEventListener === 'function') {
+                netConn.removeEventListener('change', onConnChange);
+            }
+        };
+    }
+
     function teardownTransport(reason, preserveState = false) {
         clearRtcRetryTimer();
         clearPendingRtcRecovery();
-        if (lifecycleCleanup) {
-            lifecycleCleanup();
-            lifecycleCleanup = null;
-        }
         if (pingTimer) {
             clearInterval(pingTimer);
             pingTimer = null;
         }
+        wssHealthProbePromise = null;
         fallbackToWss('wss_teardown', { notifyPeer: false, scheduleRetry: false, silent: true });
         rejectPendingPings(null, reason || 'E2EE transport closed');
         notifyRtcWaiters('closed');
@@ -1709,53 +1882,13 @@ export function createE2eeClientTransport({
                             negotiatedCapabilities: done.negotiatedCapabilities || [],
                         };
                         emitState('active', activeMeta);
-                        pingTimer = setInterval(() => {
-                            if (state === 'active' && activeTransport === 'wss') {
-                                sendControlOnWss({
-                                    type: FRAME_TYPES.PING,
-                                    flags: 0,
-                                    priority: STREAM_PRIORITY.CONTROL,
-                                    streamId: 0,
-                                    payload: new Uint8Array(0),
-                                });
-                            }
-                        }, 25_000);
-                        if (typeof pingTimer.unref === 'function') pingTimer.unref();
-
-                        if (typeof window !== 'undefined') {
-                            const onPageHide = evt => {
-                                if (!evt?.persisted) {
-                                    teardownTransport('pagehide');
+                        if (wssPingIntervalMs > 0) {
+                            pingTimer = setInterval(() => {
+                                if (state === 'active' && activeTransport === 'wss') {
+                                    void verifyWssLiveness(wssPingTimeoutMs, 'wss_ping_timeout');
                                 }
-                            };
-                            window.addEventListener('pagehide', onPageHide);
-                            let onVis = null;
-                            let onOnline = null;
-                            if (typeof document !== 'undefined' && webrtcEnabled && negotiatedWebrtc) {
-                                onVis = () => {
-                                    if (document.visibilityState !== 'visible' || state !== 'active') return;
-                                    if (activeTransport === 'webrtc' && rtc) {
-                                        sendRtcPing(rtc);
-                                    } else if (!rtc) {
-                                        rtcBackoffMs = rtcInitialBackoffMs;
-                                        scheduleRtcProbe(200);
-                                    }
-                                };
-                                onOnline = () => {
-                                    if (state !== 'active') return;
-                                    if (activeTransport === 'wss' && !rtc) {
-                                        rtcBackoffMs = rtcInitialBackoffMs;
-                                        scheduleRtcProbe(200);
-                                    }
-                                };
-                                document.addEventListener('visibilitychange', onVis);
-                                window.addEventListener('online', onOnline);
-                            }
-                            lifecycleCleanup = () => {
-                                window.removeEventListener('pagehide', onPageHide);
-                                if (onVis) document.removeEventListener('visibilitychange', onVis);
-                                if (onOnline) window.removeEventListener('online', onOnline);
-                            };
+                            }, wssPingIntervalMs);
+                            if (typeof pingTimer.unref === 'function') pingTimer.unref();
                         }
 
                         settleResolve(activeMeta);
@@ -1932,6 +2065,14 @@ export function createE2eeClientTransport({
                 this.onerror = null;
                 this.onclose = null;
                 this._sendChain = Promise.resolve();
+                this._openTimer = null;
+            }
+
+            _clearOpenTimer() {
+                if (this._openTimer) {
+                    clearTimeout(this._openTimer);
+                    this._openTimer = null;
+                }
             }
 
             _emit(type, evt) {
@@ -1943,6 +2084,7 @@ export function createE2eeClientTransport({
             }
 
             _handleOpen(selectedProtocol) {
+                this._clearOpenTimer();
                 if (this.readyState !== 0) return;
                 this.readyState = 1;
                 this.protocol = selectedProtocol || '';
@@ -1970,6 +2112,7 @@ export function createE2eeClientTransport({
             }
 
             _handleTransportClose(code = 1006, reason = '', wasClean = false) {
+                this._clearOpenTimer();
                 if (this.readyState === 3) return;
                 this.readyState = 3;
                 this._emit('close', makeCloseEvent(code, reason, wasClean));
@@ -2015,7 +2158,9 @@ export function createE2eeClientTransport({
             }
 
             close(code = 1000, reason = '') {
+                this._clearOpenTimer();
                 if (this.readyState === 2 || this.readyState === 3) return;
+                const prevReadyState = this.readyState;
                 this.readyState = 2;
                 wsStreams.delete(streamId);
                 reassembler?.clear(streamId);
@@ -2028,6 +2173,19 @@ export function createE2eeClientTransport({
                         streamId,
                         payload: textEncoder.encode(JSON.stringify({ code, reason: String(reason || '').slice(0, 120) })),
                     });
+                    // If the caller closed a still-connecting or active virtual WS (e.g. MTb dial
+                    // timeout or 7s liveness probe timeout), verify the outer transport immediately
+                    // so a silently half-open WSS or dead WebRTC channel cannot deadlock redials.
+                    if (!closedByUser && reason !== 'Workspace updating') {
+                        if (activeTransport === 'webrtc' && rtc && !rtc.closed) {
+                            sendRtcPing(rtc);
+                        } else if (activeTransport === 'wss') {
+                            void verifyWssLiveness(
+                                networkChangeProbeTimeoutMs,
+                                prevReadyState === 0 ? 'vws_dial_timeout_wss_dead' : 'vws_close_wss_dead',
+                            );
+                        }
+                    }
                 }
                 queueMicrotask(() => this._handleTransportClose(code, reason, true));
             }
@@ -2045,6 +2203,18 @@ export function createE2eeClientTransport({
         ensureConnected()
             .then(() => {
                 if (vws.readyState !== 0 || !wsStreams.has(streamId)) return;
+                if (wsOpenTimeoutMs > 0) {
+                    vws._openTimer = setTimeout(() => {
+                        vws._openTimer = null;
+                        if (vws.readyState !== 0 || !wsStreams.has(streamId) || closedByUser || state !== 'active') return;
+                        if (activeTransport === 'webrtc' && rtc && !rtc.closed) {
+                            sendRtcPing(rtc);
+                        } else if (activeTransport === 'wss') {
+                            void verifyWssLiveness(networkChangeProbeTimeoutMs, 'ws_open_wss_dead');
+                        }
+                    }, wsOpenTimeoutMs);
+                    if (typeof vws._openTimer.unref === 'function') vws._openTimer.unref();
+                }
                 enqueueFrame({
                     type: FRAME_TYPES.WS_OPEN,
                     flags: 0,
@@ -2073,8 +2243,22 @@ export function createE2eeClientTransport({
         }
     }
 
+    function forceReconnect(reason = 'manual_reconnect') {
+        if (closedByUser || state === 'mismatch') return Promise.resolve(null);
+        teardownTransport(reason);
+        return ensureConnected();
+    }
+
     function close() {
         closedByUser = true;
+        if (networkEventTimer) {
+            clearTimeout(networkEventTimer);
+            networkEventTimer = null;
+        }
+        if (lifecycleCleanup) {
+            lifecycleCleanup();
+            lifecycleCleanup = null;
+        }
         teardownTransport('Client closed');
     }
 
@@ -2082,6 +2266,9 @@ export function createE2eeClientTransport({
         ensureConnected,
         fetch: e2eeFetch,
         createVirtualWebSocket,
+        verifyWssLiveness,
+        forceReconnect,
+        notifyNetworkChange,
         suspend,
         resume,
         close,
@@ -2136,6 +2323,7 @@ export async function probeDeviceNetwork({
         autoRtcProbe: false,
         autoMeasure: false,
         persistTofuPin: false,
+        listenNetworkEvents: false,
         storage,
     });
     try {
