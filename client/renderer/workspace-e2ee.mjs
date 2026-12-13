@@ -245,6 +245,7 @@ export function createE2eeClientTransport({
     let wssHealthProbePromise = null;
     let nextStreamId = 1;
     let connectPromise = null;
+    let connectStartedAt = 0;
     let activeMeta = null;
 
     // Phase 2 WebRTC P2P state (layered underneath E2EE-Mux)
@@ -266,6 +267,7 @@ export function createE2eeClientTransport({
     let networkEventTimer = null;
     let pendingNetworkSource = null;
     let recentNetworkChangeAt = 0;
+    let lastHiddenAt = 0;
     const readNetworkSig = () => {
         try {
             const conn = typeof navigator !== 'undefined'
@@ -655,17 +657,28 @@ export function createE2eeClientTransport({
         return true;
     }
 
-    function sendRtcPing(curRtc) {
+    function sendRtcPing(curRtc, timeoutMs = rtcPingTimeoutMs) {
         if (!curRtc || rtc !== curRtc || curRtc.closed || activeTransport !== 'webrtc' || curRtc.dc?.readyState !== 'open') {
             return;
         }
-        if (curRtc.pongTimer) return; // Ping already in flight
+        const effectiveTimeout = Math.max(50, Number(timeoutMs) || rtcPingTimeoutMs);
+        const nextDeadline = Date.now() + effectiveTimeout;
+        if (curRtc.pongTimer) {
+            // Keep an existing equally fast or faster probe; tighten if a slower periodic ping is in flight.
+            if (curRtc.pongDeadline && curRtc.pongDeadline <= nextDeadline) return;
+            clearTimeout(curRtc.pongTimer);
+            curRtc.pongTimer = null;
+            curRtc.pongDeadline = 0;
+        }
         const pingPayload = randomBytes(8);
+        curRtc.pongDeadline = nextDeadline;
         curRtc.pongTimer = setTimeout(() => {
             if (rtc === curRtc && !curRtc.closed) {
+                curRtc.pongTimer = null;
+                curRtc.pongDeadline = 0;
                 fallbackToWss('rtc_ping_timeout', { status: 'fallback' });
             }
-        }, rtcPingTimeoutMs);
+        }, effectiveTimeout);
         if (typeof curRtc.pongTimer.unref === 'function') curRtc.pongTimer.unref();
         enqueueFrame({
             type: FRAME_TYPES.PING,
@@ -711,6 +724,7 @@ export function createE2eeClientTransport({
             if (cur.probeTimer) { clearTimeout(cur.probeTimer); cur.probeTimer = null; }
             if (cur.pingTimer) { clearInterval(cur.pingTimer); cur.pingTimer = null; }
             if (cur.pongTimer) { clearTimeout(cur.pongTimer); cur.pongTimer = null; }
+            cur.pongDeadline = 0;
             if (cur.ackTimer) { clearTimeout(cur.ackTimer); cur.ackTimer = null; }
             if (cur.preSwitchQueue) {
                 droppedPreSwitch = cur.preSwitchQueue.length;
@@ -922,6 +936,7 @@ export function createE2eeClientTransport({
             probeTimer: null,
             pingTimer: null,
             pongTimer: null,
+            pongDeadline: 0,
             ackTimer: null,
             sendChain: Promise.resolve(),
             recvChain: Promise.resolve(),
@@ -1362,12 +1377,14 @@ export function createE2eeClientTransport({
     function executeNetworkOrVisibilityRecovery(source) {
         if (closedByUser || state === 'mismatch' || state === 'closed') return;
         const isNetSwitch = source === 'online' || source === 'connection-change';
+        const isResume = source === 'visibility' || source === 'pageshow';
         if (state === 'idle') {
             void ensureConnected().catch(() => {});
             return;
         }
         if (state === 'connecting') {
-            if (isNetSwitch) {
+            const staleFromBackground = isResume && connectStartedAt > 0 && lastHiddenAt >= connectStartedAt;
+            if (isNetSwitch || staleFromBackground) {
                 teardownTransport(`network_${source}_redial`);
                 void ensureConnected().catch(() => {});
             }
@@ -1376,14 +1393,18 @@ export function createE2eeClientTransport({
         if (state !== 'active') return;
 
         if (activeTransport === 'webrtc' && rtc) {
-            sendRtcPing(rtc);
-            if (isNetSwitch) {
-                void verifyWssLiveness(networkChangeProbeTimeoutMs, `network_${source}_wss_dead`).then(alive => {
-                    if (!alive && !closedByUser && state === 'idle') {
-                        void ensureConnected().catch(() => {});
-                    }
-                });
+            const fastRtcTimeout = Math.min(rtcPingTimeoutMs, networkChangeProbeTimeoutMs);
+            if (isResume) {
+                recentNetworkChangeAt = Date.now();
             }
+            sendRtcPing(rtc, fastRtcTimeout);
+            // Probe the underlying E2EE-WSS socket on both network switches AND foreground resume
+            // (mobile PWA suspension frequently leaves both WebRTC UDP and WSS TCP half-open at once).
+            void verifyWssLiveness(networkChangeProbeTimeoutMs, `network_${source}_wss_dead`).then(alive => {
+                if (!alive && !closedByUser && state === 'idle') {
+                    void ensureConnected().catch(() => {});
+                }
+            });
             return;
         }
 
@@ -1426,7 +1447,8 @@ export function createE2eeClientTransport({
             pendingNetworkSource = source;
         }
         if (networkEventTimer) clearTimeout(networkEventTimer);
-        const delay = Math.max(0, networkProbeDebounceMs);
+        // If already idle on wake-up, begin reconnecting immediately instead of waiting for debounce.
+        const delay = state === 'idle' ? 0 : Math.max(0, networkProbeDebounceMs);
         if (delay === 0) {
             const chosen = pendingNetworkSource;
             pendingNetworkSource = null;
@@ -1453,7 +1475,10 @@ export function createE2eeClientTransport({
         };
         const onOnline = () => notifyNetworkChange('online');
         const onVis = () => {
-            if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+            if (typeof document === 'undefined') return;
+            if (document.visibilityState === 'hidden') {
+                lastHiddenAt = Date.now();
+            } else if (document.visibilityState === 'visible') {
                 notifyNetworkChange('visibility');
             }
         };
@@ -1506,6 +1531,7 @@ export function createE2eeClientTransport({
         reassembler?.clear();
         reassembler = null;
         connectPromise = null;
+        connectStartedAt = 0;
         if (prevWs && (prevWs.readyState === 0 || prevWs.readyState === 1)) {
             try { prevWs.close(1000, String(reason || '').slice(0, 100)); } catch {}
         }
@@ -1545,6 +1571,7 @@ export function createE2eeClientTransport({
             if (source === 'rtc' && rtc && rtc.pongTimer) {
                 clearTimeout(rtc.pongTimer);
                 rtc.pongTimer = null;
+                rtc.pongDeadline = 0;
             }
             return;
         }
@@ -1751,6 +1778,7 @@ export function createE2eeClientTransport({
         }
         if (connectPromise) return connectPromise;
 
+        connectStartedAt = Date.now();
         connectPromise = new Promise((resolveConnect, rejectConnect) => {
             emitState('connecting');
             const socket = new WebSocketImpl(wsUrl);
@@ -2177,8 +2205,13 @@ export function createE2eeClientTransport({
                     // timeout or 7s liveness probe timeout), verify the outer transport immediately
                     // so a silently half-open WSS or dead WebRTC channel cannot deadlock redials.
                     if (!closedByUser && reason !== 'Workspace updating') {
+                        const fastRtcTimeout = Math.min(rtcPingTimeoutMs, networkChangeProbeTimeoutMs);
                         if (activeTransport === 'webrtc' && rtc && !rtc.closed) {
-                            sendRtcPing(rtc);
+                            sendRtcPing(rtc, fastRtcTimeout);
+                            void verifyWssLiveness(
+                                networkChangeProbeTimeoutMs,
+                                prevReadyState === 0 ? 'vws_dial_timeout_wss_dead' : 'vws_close_wss_dead',
+                            );
                         } else if (activeTransport === 'wss') {
                             void verifyWssLiveness(
                                 networkChangeProbeTimeoutMs,
@@ -2207,8 +2240,10 @@ export function createE2eeClientTransport({
                     vws._openTimer = setTimeout(() => {
                         vws._openTimer = null;
                         if (vws.readyState !== 0 || !wsStreams.has(streamId) || closedByUser || state !== 'active') return;
+                        const fastRtcTimeout = Math.min(rtcPingTimeoutMs, networkChangeProbeTimeoutMs);
                         if (activeTransport === 'webrtc' && rtc && !rtc.closed) {
-                            sendRtcPing(rtc);
+                            sendRtcPing(rtc, fastRtcTimeout);
+                            void verifyWssLiveness(networkChangeProbeTimeoutMs, 'ws_open_wss_dead');
                         } else if (activeTransport === 'wss') {
                             void verifyWssLiveness(networkChangeProbeTimeoutMs, 'ws_open_wss_dead');
                         }
