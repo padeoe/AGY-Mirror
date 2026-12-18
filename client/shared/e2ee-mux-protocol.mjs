@@ -96,8 +96,8 @@ export const FRAME_TYPES = Object.freeze({
 });
 
 export const DEFAULT_WEBRTC_ICE_SERVERS = Object.freeze([
-    Object.freeze({ urls: 'stun:stun.l.google.com:19302' }),
     Object.freeze({ urls: 'stun:stun.cloudflare.com:3478' }),
+    Object.freeze({ urls: 'stun:stun.l.google.com:19302' }),
 ]);
 
 export const FRAME_FLAGS = Object.freeze({

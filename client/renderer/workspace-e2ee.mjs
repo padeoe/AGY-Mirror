@@ -42,6 +42,9 @@ const RTC_ACK_DELAY_MS = 80;
 const RTC_MAX_UNACKED_BYTES = 4 * 1024 * 1024;
 const RTC_RECOVERY_TIMEOUT_MS = 5_000;
 const RTC_SWITCH_BARRIER_TIMEOUT_MS = 8_000;
+const RTC_PRESWITCH_MAX_FRAMES = 2048;
+const RTC_CLOSED_SESSION_CACHE_MS = 20_000;
+const RTC_CLOSED_SESSION_MAX_ENTRIES = 16;
 const PROBE_STORAGE_PREFIX = 'cloud-agy:e2ee:probe:';
 const PROBE_CHANNEL_NAME = 'cloud-agy-e2ee-probe';
 const DEFAULT_PROBE_MAX_AGE_MS = 5 * 60 * 1000;
@@ -208,10 +211,15 @@ export function createE2eeClientTransport({
     webrtcEnabled = false,
     iceServers = DEFAULT_WEBRTC_ICE_SERVERS,
     rtcProbeTimeoutMs = 10_000,
+    rtcInitialProbeDelayMs = 0,
+    deferRtcProbeUntilReady = false,
+    rtcReadyFallbackMs = 2_500,
     rtcInitialBackoffMs = 15_000,
     rtcMaxBackoffMs = 60_000,
     rtcPingIntervalMs = 20_000,
     rtcPingTimeoutMs = 6_000,
+    rtcInitialPingDelayMs = 1_500,
+    rtcFastPingTimeoutMs = 2_500,
     wssPingIntervalMs = 25_000,
     wssPingTimeoutMs = 6_000,
     wsOpenTimeoutMs = 3_500,
@@ -254,6 +262,8 @@ export function createE2eeClientTransport({
     let switchingToRtc = false;
     let rtc = null;
     let pendingRtcRecovery = null;
+    let workspaceReady = !deferRtcProbeUntilReady;
+    const recentClosedRtcSessions = new Map(); // rtcSessionId -> { dispatchedRecvCount, closedAt }
     let rtcRetryTimer = null;
     let rtcBackoffMs = rtcInitialBackoffMs;
     let lastRtcProbe = null;
@@ -470,6 +480,9 @@ export function createE2eeClientTransport({
                         try {
                             directSamples.push(await sendCorrelatedPing('rtc', 3000));
                         } catch {
+                            if (activeTransport === 'webrtc' && rtc && !rtc.closed && state === 'active' && !closedByUser) {
+                                sendRtcPing(rtc, Math.min(rtcPingTimeoutMs, rtcFastPingTimeoutMs));
+                            }
                             break;
                         }
                     }
@@ -553,6 +566,32 @@ export function createE2eeClientTransport({
         if (!pendingRtcRecovery) return;
         if (pendingRtcRecovery.timer) clearTimeout(pendingRtcRecovery.timer);
         pendingRtcRecovery = null;
+    }
+
+    function recordClosedRtcSession(rtcSessionId, dispatchedRecvCount) {
+        if (!rtcSessionId) return;
+        const now = Date.now();
+        for (const [id, entry] of recentClosedRtcSessions) {
+            if (now - entry.closedAt > RTC_CLOSED_SESSION_CACHE_MS) {
+                recentClosedRtcSessions.delete(id);
+            }
+        }
+        if (recentClosedRtcSessions.size >= RTC_CLOSED_SESSION_MAX_ENTRIES) {
+            const oldestKey = recentClosedRtcSessions.keys().next().value;
+            if (oldestKey !== undefined) recentClosedRtcSessions.delete(oldestKey);
+        }
+        recentClosedRtcSessions.set(rtcSessionId, { dispatchedRecvCount, closedAt: now });
+    }
+
+    function lookupClosedRtcSession(rtcSessionId) {
+        if (!rtcSessionId) return null;
+        const entry = recentClosedRtcSessions.get(rtcSessionId);
+        if (!entry) return null;
+        if (Date.now() - entry.closedAt > RTC_CLOSED_SESSION_CACHE_MS) {
+            recentClosedRtcSessions.delete(rtcSessionId);
+            return null;
+        }
+        return entry;
     }
 
     function resetStreamsAfterUnrecoverableRtcLoss(reasonMessage) {
@@ -722,10 +761,14 @@ export function createE2eeClientTransport({
             dispatchedRecvCount = cur.dispatchedRecvCount || 0n;
             ackedSentSeq = cur.ackedSentSeq || 0n;
             if (cur.probeTimer) { clearTimeout(cur.probeTimer); cur.probeTimer = null; }
+            if (cur.initialPingTimer) { clearTimeout(cur.initialPingTimer); cur.initialPingTimer = null; }
             if (cur.pingTimer) { clearInterval(cur.pingTimer); cur.pingTimer = null; }
             if (cur.pongTimer) { clearTimeout(cur.pongTimer); cur.pongTimer = null; }
             cur.pongDeadline = 0;
             if (cur.ackTimer) { clearTimeout(cur.ackTimer); cur.ackTimer = null; }
+            if ((wasConnected || wasBound) && cur.rtcSessionId) {
+                recordClosedRtcSession(cur.rtcSessionId, dispatchedRecvCount);
+            }
             if (cur.preSwitchQueue) {
                 droppedPreSwitch = cur.preSwitchQueue.length;
                 cur.preSwitchQueue.length = 0;
@@ -836,7 +879,7 @@ export function createE2eeClientTransport({
                         })),
                     });
                 }
-                const hasPartialReassembly = Boolean(reassembler && reassembler.activeStreams() > 0);
+                const hasPartialReassembly = Boolean((wasConnected || wasBound) && reassembler && reassembler.activeStreams() > 0);
                 const cleanManualFallback = reason === 'manual_fallback' || reason === 'simulated_udp_drop';
                 const maybeCorrupted = droppedPreSwitch > 0
                     || hasPartialReassembly
@@ -934,6 +977,7 @@ export function createE2eeClientTransport({
             candidateInfo: null,
             startedAt,
             probeTimer: null,
+            initialPingTimer: null,
             pingTimer: null,
             pongTimer: null,
             pongDeadline: 0,
@@ -985,6 +1029,8 @@ export function createE2eeClientTransport({
                 fallbackToWss(`pc_${connState}`);
             } else if (iceState === 'failed' || iceState === 'closed') {
                 fallbackToWss(`ice_${iceState}`);
+            } else if (activeTransport === 'webrtc' && (connState === 'disconnected' || iceState === 'disconnected')) {
+                sendRtcPing(curRtc, Math.min(rtcPingTimeoutMs, rtcFastPingTimeoutMs));
             }
         };
         pc.onconnectionstatechange = handlePcStateChange;
@@ -1110,7 +1156,7 @@ export function createE2eeClientTransport({
                 // Hold early post-bind RTC frames until SWITCH_TO_RTC_ACK arrives on WSS so
                 // direct UDP frames can never overtake in-flight WSS frames.
                 if (!curRtc.switched) {
-                    if (curRtc.preSwitchQueue.length >= 512) {
+                    if (curRtc.preSwitchQueue.length >= RTC_PRESWITCH_MAX_FRAMES) {
                         fallbackToWss('rtc_preswitch_overflow');
                         return;
                     }
@@ -1511,6 +1557,7 @@ export function createE2eeClientTransport({
     function teardownTransport(reason, preserveState = false) {
         clearRtcRetryTimer();
         clearPendingRtcRecovery();
+        recentClosedRtcSessions.clear();
         if (pingTimer) {
             clearInterval(pingTimer);
             pingTimer = null;
@@ -1621,6 +1668,13 @@ export function createE2eeClientTransport({
                     reason: '',
                     at: Date.now(),
                 };
+                if (rtcInitialPingDelayMs > 0) {
+                    curRtc.initialPingTimer = setTimeout(() => {
+                        curRtc.initialPingTimer = null;
+                        sendRtcPing(curRtc, Math.min(rtcPingTimeoutMs, rtcFastPingTimeoutMs));
+                    }, rtcInitialPingDelayMs);
+                    if (typeof curRtc.initialPingTimer.unref === 'function') curRtc.initialPingTimer.unref();
+                }
                 curRtc.pingTimer = setInterval(() => sendRtcPing(curRtc), rtcPingIntervalMs);
                 if (typeof curRtc.pingTimer.unref === 'function') curRtc.pingTimer.unref();
                 notifyRtcWaiters('connected');
@@ -1648,6 +1702,23 @@ export function createE2eeClientTransport({
                     peerRecvCount: typeof meta?.peerRecvCount === 'number' ? meta.peerRecvCount : null,
                     peerAck: Boolean(meta?.ack),
                 });
+            } else if (!meta?.ack && meta?.replayV1 === true && ws?.readyState === 1) {
+                const closedEntry = lookupClosedRtcSession(meta.rtcSessionId);
+                if (closedEntry) {
+                    sendControlOnWss({
+                        type: FRAME_TYPES.SWITCH_TO_WSS,
+                        flags: 0,
+                        priority: STREAM_PRIORITY.CONTROL,
+                        streamId: 0,
+                        payload: textEncoder.encode(JSON.stringify({
+                            rtcSessionId: meta.rtcSessionId,
+                            reason: 'ack',
+                            peerRecvCount: Number(closedEntry.dispatchedRecvCount),
+                            replayV1: true,
+                            ack: true,
+                        })),
+                    });
+                }
             }
             return;
         }
@@ -1780,7 +1851,7 @@ export function createE2eeClientTransport({
 
         connectStartedAt = Date.now();
         connectPromise = new Promise((resolveConnect, rejectConnect) => {
-            emitState('connecting');
+            emitState('connecting', { phase: 'ws_opening' });
             const socket = new WebSocketImpl(wsUrl);
             socket.binaryType = 'arraybuffer';
             ws = socket;
@@ -1820,6 +1891,7 @@ export function createE2eeClientTransport({
                     return;
                 }
                 try {
+                    emitState('connecting', { phase: 'pq_handshake' });
                     const pinned = readPinnedDigest();
                     const clientCapabilities = [
                         DEVICE_CAPABILITIES.E2EE_V1,
@@ -1854,6 +1926,7 @@ export function createE2eeClientTransport({
                         }
                         let done;
                         try {
+                            emitState('connecting', { phase: 'pq_verifying' });
                             done = await handshake.processServerHello(serverHello);
                         } catch (err) {
                             if (socket !== ws || closedByUser) return;
@@ -1909,7 +1982,7 @@ export function createE2eeClientTransport({
                             peerIdentityDigestBase64Url: done.peerIdentityDigestBase64Url,
                             negotiatedCapabilities: done.negotiatedCapabilities || [],
                         };
-                        emitState('active', activeMeta);
+                        emitState('active', { ...activeMeta, phase: 'active' });
                         if (wssPingIntervalMs > 0) {
                             pingTimer = setInterval(() => {
                                 if (state === 'active' && activeTransport === 'wss') {
@@ -1920,9 +1993,11 @@ export function createE2eeClientTransport({
                         }
 
                         settleResolve(activeMeta);
-                        // Asynchronous zero-wait WebRTC upgrade after WSS is live
+                        // Start WebRTC upgrade either immediately (default for direct API/tests)
+                        // or after workspace first render (with a short fallback timer) so ICE/DTLS
+                        // and SWITCH_TO_RTC never contend with initial bootstrap & Language Server RPCs.
                         if (autoRtcProbe && webrtcEnabled && negotiatedWebrtc && RTCPeerConnectionImpl) {
-                            scheduleRtcProbe(0);
+                            scheduleRtcProbe(workspaceReady ? rtcInitialProbeDelayMs : rtcReadyFallbackMs);
                         } else if (autoMeasure && !initialMeasureDone) {
                             initialMeasureDone = true;
                             void measureLatency({ forceReprobe: false }).catch(() => {});
@@ -2297,6 +2372,24 @@ export function createE2eeClientTransport({
         teardownTransport('Client closed');
     }
 
+    function notifyWorkspaceReady() {
+        if (workspaceReady) return;
+        workspaceReady = true;
+        if (
+            !closedByUser
+            && state === 'active'
+            && activeTransport === 'wss'
+            && autoRtcProbe
+            && webrtcEnabled
+            && negotiatedWebrtc
+            && RTCPeerConnectionImpl
+            && !rtc
+            && !pendingRtcRecovery
+        ) {
+            scheduleRtcProbe(Math.max(150, rtcInitialProbeDelayMs));
+        }
+    }
+
     return {
         ensureConnected,
         fetch: e2eeFetch,
@@ -2304,6 +2397,7 @@ export function createE2eeClientTransport({
         verifyWssLiveness,
         forceReconnect,
         notifyNetworkChange,
+        notifyWorkspaceReady,
         suspend,
         resume,
         close,
